@@ -5,6 +5,7 @@ const { Redis } = require('@upstash/redis');
 const { Resend } = require('resend');
 const crypto = require('crypto');
 const historicalCounts = require('../lib/historical-counts');
+const lowStock = require('../lib/low-stock'); // NIPPLE-PER-COUNT
 
 // --- CONFIGURATION ---
 const {
@@ -85,39 +86,34 @@ async function handleOrderCreate(orderPayload) {
         }
     });
 
-    const currentLowStockItems = [];
-    const allSpokeProducts = allSpokesResponse.body.data.products.edges;
+    // 2. THRESHOLD LOGIC (lib/low-stock.js): spokes exactly as before (product switch + variant threshold, alert when UNDER the threshold).
+    const allSpokeProducts = allSpokesResponse.body.data.products.edges.map((e) => e.node);
+    const currentLowStockItems = lowStock.spokeLowStock(allSpokeProducts);
 
-    for (const { node: product } of allSpokeProducts) {
-      // Product-level monitoring check remains the same
-      const isMonitoringEnabled = product.inventoryMonitoringEnabled?.value === 'true';
-      if (!isMonitoringEnabled) continue;
-
-      for (const { node: variant } of product.variants.edges) {
-        if (variant.title.endsWith(' / -')) continue;
-
-        // 2. UPDATED THRESHOLD LOGIC:
-        // It now reads the threshold from the VARIANT's metafield.
-        // If a variant doesn't have the metafield, it defaults to 0 and will likely not be reported.
-        const thresholdString = variant.inventoryAlertThreshold?.value || '0';
-        const alertThreshold = parseInt(thresholdString, 10);
-        
-        // We add a check to only include variants that have a specific threshold set.
-        if (alertThreshold <= 0) continue;
-
-        if (variant.inventoryQuantity < alertThreshold) {
-          currentLowStockItems.push({
-            productTitle: product.title, 
-            alertThreshold: alertThreshold, // This is now the variant-specific threshold
-            variantTitle: variant.title,
-            sku: variant.sku, 
-            quantity: variant.inventoryQuantity,
-            historicalCount: parseInt(variant.historicalOrderCount?.value, 10) || 0,
-          });
-        }
-      }
+    // NIPPLE-PER-COUNT: the builder nipple products (tag component:nipple) use the same variant threshold; a variant without a threshold is never reported. A failed read never stops the spoke report.
+    let nippleReadFailed = false;
+    try {
+        const nippleResponse = await new shopify.clients.Graphql({ session: getSession() }).query({
+            data: {
+                query: `query { products(first: 20, query: "tag:'component:nipple'") {
+                    edges { node {
+                        title
+                        inventoryMonitoringEnabled: metafield(namespace: "custom", key: "inventory_monitoring_enabled") { value }
+                        variants(first: 100) { edges { node {
+                            id title inventoryQuantity sku
+                            inventoryAlertThreshold: metafield(namespace: "custom", key: "inventory_alert_threshold") { value }
+                            historicalOrderCount: metafield(namespace: "custom", key: "historical_order_count") { value }
+                        }}}
+                    }}
+                }}`
+            }
+        });
+        currentLowStockItems.push(...lowStock.nippleLowStock(nippleResponse.body.data.products.edges.map((e) => e.node)));
+    } catch (e) {
+        nippleReadFailed = true;
+        console.error('Nipple stock: could not read the nipple products, spokes only this time:', e.message);
     }
-    
+
     const previousReportJSON = await redis.get('last_report_list_json');
     let previousLowStockSKUs = [];
     try {
@@ -129,7 +125,7 @@ async function handleOrderCreate(orderPayload) {
         previousLowStockSKUs = [];
     }
     
-    const currentLowStockSKUs = currentLowStockItems.map(item => item.sku).sort();
+    const currentLowStockSKUs = lowStock.skusForMemory(currentLowStockItems, previousLowStockSKUs, nippleReadFailed);
 
     if (JSON.stringify(previousLowStockSKUs.sort()) === JSON.stringify(currentLowStockSKUs)) {
       console.log('Low-stock list unchanged. No new report needed.');
@@ -139,22 +135,7 @@ async function handleOrderCreate(orderPayload) {
     if (currentLowStockItems.length > 0) {
         // 3. UPDATED REPORTING LOGIC:
         // The report grouping is simplified, and the specific threshold is shown for each variant.
-        let reportHtml = `<h1>Cumulative Low Stock Report</h1><p>The following spoke products have variants below their defined stock thresholds.</p>`;
-        const groupedItems = currentLowStockItems.reduce((acc, item) => {
-            const key = item.productTitle; // Group by product title only
-            if (!acc[key]) acc[key] = [];
-            acc[key].push(item);
-            return acc;
-        }, {});
-
-        for (const groupName in groupedItems) {
-            reportHtml += `<hr><h3>${groupName}</h3><ul>`;
-            for (const item of groupedItems[groupName]) {
-                reportHtml += `<li><strong>${item.variantTitle}</strong><br>SKU: ${item.sku || 'N/A'}<br>Current Quantity: ${item.quantity} (Alert Threshold: ${item.alertThreshold})<br>Historical Sales Count: ${item.historicalCount}</li>`;
-            }
-            reportHtml += `</ul>`;
-        }
-        reportHtml += `<hr><p>Please consider reordering soon.</p>`;
+        const reportHtml = lowStock.buildReportHtml(currentLowStockItems);   // lib/low-stock.js: spokes exactly as before, nipples in a second block
         
         await resend.emails.send({
             from: 'LoamLabs Alerts <info@loamlabsusa.com>',
