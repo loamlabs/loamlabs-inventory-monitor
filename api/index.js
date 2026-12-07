@@ -5,6 +5,7 @@ const { Redis } = require('@upstash/redis');
 const { Resend } = require('resend');
 const crypto = require('crypto');
 const historicalCounts = require('../lib/historical-counts');
+const lowStockRead = require('../lib/low-stock-read');
 const lowStock = require('../lib/low-stock'); // NIPPLE-PER-COUNT
 
 // --- CONFIGURATION ---
@@ -68,70 +69,43 @@ async function handleOrderCreate(orderPayload) {
     console.log("Handling Order Create event...");
     await updateHistoricalCounts(orderPayload.line_items, 'increment');
     
-    // 1. UPDATED GRAPHQL QUERY:
-    // The query now fetches 'inventory_alert_threshold' from each VARIANT, not the product.
-    const allSpokesResponse = await new shopify.clients.Graphql({ session: getSession() }).query({
-        data: {
-            query: `query { products(first: 250, query: "tag:'component:spoke'") {
-                edges { node {
-                    title
-                    inventoryMonitoringEnabled: metafield(namespace: "custom", key: "inventory_monitoring_enabled") { value }
-                    variants(first: 100) { edges { node {
-                        id title inventoryQuantity sku
-                        inventoryAlertThreshold: metafield(namespace: "custom", key: "inventory_alert_threshold") { value }
-                        historicalOrderCount: metafield(namespace: "custom", key: "historical_order_count") { value }
-                    }}}
-                }}
-            }}`
-        }
-    });
-
-    // 2. THRESHOLD LOGIC (lib/low-stock.js): spokes exactly as before (product switch + variant threshold, alert when UNDER the threshold).
-    const allSpokeProducts = allSpokesResponse.body.data.products.edges.map((e) => e.node);
-    const currentLowStockItems = lowStock.spokeLowStock(allSpokeProducts);
+    // 1. READ (lib/low-stock-read.js, MONITOR-FIX Dec 6): every product of the tag and ALL its variants, one product at a time in pages of 100 (the old query only saw the first 100 variants).
+    // Thresholds are explicit only, there is no default (lib/low-stock.js).
+    const monitorGql = async (query, variables) => (await new shopify.clients.Graphql({ session: getSession() }).query({ data: { query, variables } })).body;
+    const readLog = (m) => console.warn(m);
+    const spokeRead = await lowStockRead.readProducts(monitorGql, { tag: 'component:spoke', kind: 's', log: readLog }); // throws when the products cannot be listed (as before: the webhook fails and Shopify retries)
+    const currentLowStockItems = lowStock.spokeLowStock(spokeRead.products);
+    const failedPrefixes = [...spokeRead.failed]; // products that could not be read in full keep their previous memory
 
     // NIPPLE-PER-COUNT: the builder nipple products (tag component:nipple) use the same variant threshold; a variant without a threshold is never reported. A failed read never stops the spoke report.
-    let nippleReadFailed = false;
     try {
-        const nippleResponse = await new shopify.clients.Graphql({ session: getSession() }).query({
-            data: {
-                query: `query { products(first: 20, query: "tag:'component:nipple'") {
-                    edges { node {
-                        title
-                        inventoryMonitoringEnabled: metafield(namespace: "custom", key: "inventory_monitoring_enabled") { value }
-                        variants(first: 100) { edges { node {
-                            id title inventoryQuantity sku
-                            inventoryAlertThreshold: metafield(namespace: "custom", key: "inventory_alert_threshold") { value }
-                            historicalOrderCount: metafield(namespace: "custom", key: "historical_order_count") { value }
-                        }}}
-                    }}
-                }}`
-            }
-        });
-        currentLowStockItems.push(...lowStock.nippleLowStock(nippleResponse.body.data.products.edges.map((e) => e.node)));
+        const nippleRead = await lowStockRead.readProducts(monitorGql, { tag: 'component:nipple', kind: 'n', log: readLog });
+        currentLowStockItems.push(...lowStock.nippleLowStock(nippleRead.products));
+        failedPrefixes.push(...nippleRead.failed);
     } catch (e) {
-        nippleReadFailed = true;
+        failedPrefixes.push('n:');
         console.error('Nipple stock: could not read the nipple products, spokes only this time:', e.message);
     }
 
-    const previousReportJSON = await redis.get('last_report_list_json');
-    let previousLowStockSKUs = [];
+    // 2. MEMORY: the last reported list is kept by variant id under a NEW key (the old key, last_report_list_json, held SKUs and is left alone, so a rollback finds its own memory).
+    const previousReport = await redis.get('last_report_ids_json');
+    let previousLowStockKeys = [];
     try {
-        if (previousReportJSON) {
-            previousLowStockSKUs = JSON.parse(previousReportJSON);
-        }
+        // the Redis client may hand back the stored JSON already parsed (an array) or as text
+        previousLowStockKeys = Array.isArray(previousReport) ? previousReport : (previousReport ? JSON.parse(previousReport) : []);
+        if (!Array.isArray(previousLowStockKeys)) previousLowStockKeys = [];
     } catch (e) {
         console.warn("Could not parse previous report from Redis, it might be malformed. Starting fresh.");
-        previousLowStockSKUs = [];
+        previousLowStockKeys = [];
     }
-    
-    const currentLowStockSKUs = lowStock.skusForMemory(currentLowStockItems, previousLowStockSKUs, nippleReadFailed);
 
-    if (JSON.stringify(previousLowStockSKUs.sort()) === JSON.stringify(currentLowStockSKUs)) {
+    const currentLowStockKeys = lowStock.memoryFor(currentLowStockItems, previousLowStockKeys, failedPrefixes);
+
+    if (JSON.stringify([...previousLowStockKeys].sort()) === JSON.stringify(currentLowStockKeys)) {
       console.log('Low-stock list unchanged. No new report needed.');
       return;
     }
-    
+
     if (currentLowStockItems.length > 0) {
         // 3. UPDATED REPORTING LOGIC:
         // The report grouping is simplified, and the specific threshold is shown for each variant.
@@ -148,7 +122,7 @@ async function handleOrderCreate(orderPayload) {
         console.log('All previously low-stock items have been restocked. Clearing memory and not sending an email.');
     }
 
-    await redis.set('last_report_list_json', JSON.stringify(currentLowStockSKUs));
+    await redis.set('last_report_ids_json', JSON.stringify(currentLowStockKeys));
     console.log('Updated low-stock list in database memory.');
 }
 
