@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHandler } from '../api/request-notification.js';
-import { looksLikeEmail, buildReply, productLink, skipReason, guardKey, BUILDER_URL, GUARD_SECONDS, AUTOREPLY_FROM, AUTOREPLY_REPLY_TO } from '../lib/notify-autoreply.js';
+import { looksLikeEmail, leadTimePhrase, DEFAULT_LEAD_TIME, VARIANT_QUERY, buildReply, productLink, skipReason, guardKey, BUILDER_URL, GUARD_SECONDS, AUTOREPLY_FROM, AUTOREPLY_REPLY_TO } from '../lib/notify-autoreply.js';
 
 const gid = (n) => `gid://shopify/ProductVariant/${n}`;
 // the store's variants as Shopify returns them
@@ -14,6 +14,14 @@ const STORE = {
   1004: { id: gid(1004), inventoryPolicy: 'DENY', product: { title: 'Retired Rim', handle: 'retired-rim', tags: ['component:rim'] } },
   1005: { id: gid(1005), inventoryPolicy: 'CONTINUE', product: { title: 'Hope Hub Conversion Kit', handle: 'hope-kit', tags: ['component:hub-kit'] } },
   1006: { id: gid(1006), inventoryPolicy: 'CONTINUE', product: { title: 'Tire <b>One</b> & Co Rim', handle: 'tire-one', tags: ['Component:Rim'] } },
+  // products with a lead time of their own (custom.lead_time_days, the product's metafield, a whole number of business days)
+  1010: { id: gid(1010), inventoryPolicy: 'CONTINUE', product: { title: 'Short Lead Rim', handle: 'short-lead', tags: ['component:rim'], leadTime: { value: '5' } } },
+  1011: { id: gid(1011), inventoryPolicy: 'CONTINUE', product: { title: 'Long Lead Hub', handle: 'long-lead', tags: ['component:hub'], leadTime: { value: '30' } } },
+  1012: { id: gid(1012), inventoryPolicy: 'CONTINUE', product: { title: 'Zero Lead Rim', handle: 'zero-lead', tags: ['component:rim'], leadTime: { value: '0' } } },
+  1013: { id: gid(1013), inventoryPolicy: 'CONTINUE', product: { title: 'Text Lead Rim', handle: 'text-lead', tags: ['component:rim'], leadTime: { value: 'soon' } } },
+  1014: { id: gid(1014), inventoryPolicy: 'CONTINUE', product: { title: 'Ten Day Rim', handle: 'ten-day', tags: ['component:rim'], leadTime: { value: '10' } } },
+  1015: { id: gid(1015), inventoryPolicy: 'CONTINUE', product: { title: 'Empty Lead Rim', handle: 'empty-lead', tags: ['component:rim'], leadTime: { value: '' } } },
+  1016: { id: gid(1016), inventoryPolicy: 'CONTINUE', product: { title: 'Null Lead Rim', handle: 'null-lead', tags: ['component:rim'], leadTime: null } },
   1007: { id: gid(1007), inventoryPolicy: 'CONTINUE', product: { title: 'Plain Product', handle: 'plain', tags: [] } },
 };
 function world({ failCustomerSend = false, failGql = false, failRedisSet = false, failOwner = false } = {}) {
@@ -182,4 +190,55 @@ test('buildReply and the constants: nothing added to the approved text (no price
   assert.equal(/[$%]|discount|free|best|guarantee|save|sale/i.test(r.text), false);
   assert.equal(BUILDER_URL, 'https://loamlabsusa.com/pages/custom-wheel-builder'); assert.equal(AUTOREPLY_REPLY_TO, 'info@loamlabsusa.com'); assert.ok(AUTOREPLY_FROM.endsWith('<notify@loamlabsusa.com>'));
   assert.equal(guardKey('A@B.com', 'h'), guardKey(' a@b.com ', 'h')); assert.notEqual(guardKey('a@b.com', 'h'), guardKey('a@b.com', 'g'));
+});
+
+// ---- NOTIFY-AUTOREPLY lead time: the phrase follows the product's own lead_time_days, worded the way the product page words it (snippets/buy-buttons.liquid) ----------------------------------
+test('leadTimePhrase: the page\'s own rule (business days, weeks of 5 rounded up): 1 to 5 days is 5-7 business days, then N-(N+1) weeks', () => {
+  const rows = [['1', '5-7 business days'], ['5', '5-7 business days'], ['6', '2-3 weeks'], ['10', '2-3 weeks'], ['11', '3-4 weeks'], ['15', '3-4 weeks'], ['20', '4-5 weeks'], ['30', '6-7 weeks'], ['31', '7-8 weeks'], ['60', '12-13 weeks'], [' 10 ', '2-3 weeks'], [10, '2-3 weeks'], [30, '6-7 weeks']];
+  for (const [v, want] of rows) assert.equal(leadTimePhrase(v), want, String(v));
+});
+
+test('leadTimePhrase: missing, empty, zero, negative or not a number keeps the approved "2-3 weeks"', () => {
+  for (const v of [undefined, null, '', '   ', '0', 0, '0.0', '-5', -5, 'soon', 'abc', '5 days', '5-10', '1e3', NaN, {}, [], true]) assert.equal(leadTimePhrase(v), DEFAULT_LEAD_TIME, JSON.stringify(v));
+  assert.equal(DEFAULT_LEAD_TIME, '2-3 weeks');
+});
+
+test('a product with a short lead time: the sentence says 5-7 business days in the plain text AND the html, and nothing else of the approved text changes', async () => {
+  const w = world();
+  try {
+    await click(w, { variantId: '1010' }); const [m] = customer(w); assert.equal(customer(w).length, 1);
+    assert.ok(m.text.includes("Special orders typically ship within 5-7 business days, and we'll let you know if it needs longer."));
+    assert.ok(m.html.includes("Special orders typically ship within 5-7 business days, and we'll let you know if it needs longer."));
+    assert.equal(m.text.includes('2-3 weeks'), false); assert.equal(m.html.includes('2-3 weeks'), false);
+    const base = buildReply({ name: 'Short Lead Rim', link: 'https://loamlabsusa.com/products/short-lead?variant=1010' });
+    assert.equal(m.text, base.text.replace('2-3 weeks', '5-7 business days'), 'only the phrase differs');
+    assert.equal(m.html, base.html.replace('2-3 weeks', '5-7 business days'));
+    assert.equal(m.subject, 'About your request for Short Lead Rim');
+  } finally { w.restore(); }
+});
+
+test('a long lead time (30 business days) says 6-7 weeks; 10 days says 2-3 weeks like the page', async () => {
+  const w = world();
+  try {
+    await click(w, { variantId: '1011' }); assert.ok(customer(w)[0].text.includes('ship within 6-7 weeks, and')); assert.ok(customer(w)[0].html.includes('ship within 6-7 weeks, and'));
+    await click(w, { variantId: '1014' }); assert.ok(customer(w)[1].text.includes('ship within 2-3 weeks, and'));
+  } finally { w.restore(); }
+});
+
+test('missing, empty, zero, text and null lead times keep "2-3 weeks" exactly as approved (plain and html)', async () => {
+  for (const variantId of ['1001', '1012', '1013', '1015', '1016']) {
+    const w = world();
+    try { await click(w, { variantId }); const [m] = customer(w); assert.equal(customer(w).length, 1, variantId); assert.ok(m.text.includes("Special orders typically ship within 2-3 weeks, and we'll let you know if it needs longer."), variantId); assert.ok(m.html.includes('ship within 2-3 weeks, and'), variantId); } finally { w.restore(); }
+  }
+});
+
+test('the lead time rides on the same single Shopify read (no extra call), and the query asks for custom.lead_time_days on the product', async () => {
+  const w = world();
+  try { await click(w, { variantId: '1010' }); assert.equal(w.gqlCalls.length, 1); assert.equal(w.setCalls.length, 1); assert.equal(w.redisReads, 0); } finally { w.restore(); }
+  assert.ok(/product \{[^}]*leadTime: metafield\(namespace: "custom", key: "lead_time_days"\) \{ value \}/.test(VARIANT_QUERY));
+  assert.equal((VARIANT_QUERY.match(/node\(id/g) || []).length, 1);
+});
+
+test('the lead time wording adds nothing: no prices, discount words or promises (every phrase the rule can produce)', () => {
+  for (const d of [1, 5, 6, 10, 30, 100]) { const t = buildReply({ name: 'N', link: 'https://loamlabsusa.com/products/n', leadTime: String(d) }).text; assert.equal(/[$%]|discount|free|best|guarantee|save|sale/i.test(t), false, String(d)); assert.equal(t.split('\n').length, 4); }
 });
