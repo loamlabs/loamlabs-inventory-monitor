@@ -1,6 +1,7 @@
 import { Redis } from '@upstash/redis';
 import { Resend } from 'resend';
 import { createHmac } from 'crypto';
+import { buildItsBack } from '../lib/its-back-email.js';
 import { syncSiblingInventory, makeSyncGql } from '../lib/sync-siblings.js';
 
 export const config = {
@@ -141,42 +142,14 @@ export default async function handler(req, res) {
     const productTitle = variant.product.title;
     const variantTitle = variant.title;
     const productUrl = `${variant.product.onlineStoreUrl}?variant=${variantId}`;
-    const imageUrl = variant.image?.url || variant.product.featuredImage?.url;
-
-    const emailHtmlBody = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #333; }
-          .container { max-width: 600px; margin: auto; padding: 20px; border: 1px solid #eee; border-radius: 8px; }
-          .product-box { border: 1px solid #ddd; padding: 20px; text-align: center; border-radius: 5px; margin-top: 20px; }
-          .product-image { max-width: 150px; height: auto; margin-bottom: 20px; }
-          .cta-button { display: inline-block; background-color: #1a1a1a; color: #ffffff; padding: 14px 28px; text-decoration: none; font-weight: bold; border-radius: 5px; margin-top: 20px; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h2>Great News!</h2>
-          <p>The item you requested a notification for is now back in stock.</p>
-          <div class="product-box">
-            ${imageUrl ? `<img src="${imageUrl}" alt="${productTitle}" class="product-image">` : ''}
-            <h3>${productTitle}</h3>
-            <p><strong>Variant:</strong> ${variantTitle}</p>
-            <a href="${productUrl}" class="cta-button">View Product</a>
-          </div>
-          <p style="text-align:center; margin-top:30px; font-size: 14px; color: #777;">Stock is limited. Don't miss out!</p>
-        </div>
-      </body>
-      </html>
-    `;
+    const { html: emailHtmlBody, text: emailTextBody } = buildItsBack({ productTitle, variantTitle, productUrl });
 
     await resend.emails.send({
       from: 'LoamLabs Support <notify@loamlabsusa.com>',
       to: uniqueEmails,
       subject: `✅ It's Back! ${productTitle} is in stock`,
       html: emailHtmlBody,
-      text: `Great news! The item you wanted, ${productTitle} (${variantTitle}), is back in stock. Shop now: ${productUrl}`
+      text: emailTextBody
     });
 
     await redis.del(redisKey);
