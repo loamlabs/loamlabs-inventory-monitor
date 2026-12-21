@@ -242,3 +242,12 @@ test('the lead time rides on the same single Shopify read (no extra call), and t
 test('the lead time wording adds nothing: no prices, discount words or promises (every phrase the rule can produce)', () => {
   for (const d of [1, 5, 6, 10, 30, 100]) { const t = buildReply({ name: 'N', link: 'https://loamlabsusa.com/products/n', leadTime: String(d) }).text; assert.equal(/[$%]|discount|free|best|guarantee|save|sale/i.test(t), false, String(d)); assert.equal(t.split('\n').length, 4); }
 });
+
+test('the html reads like a plain personal email: no container, max-width, background, border or style at all; still escapes the name, keeps both links and the closing LoamLabs', () => {
+  const { html, text } = buildReply({ name: 'A <b>&"Hub"', link: 'https://loamlabsusa.com/products/x?variant=1', leadTime: '5' });
+  assert.equal(/<style|style=|container|max-width|background|border|<table|<img|box-shadow|margin: ?auto/i.test(html), false);
+  assert.equal(html.includes('<b>'), false); assert.ok(html.includes('A &lt;b&gt;&amp;'));
+  assert.ok(html.includes('<a href="https://loamlabsusa.com/products/x?variant=1">')); assert.ok(html.includes('<a href="' + BUILDER_URL + '">'));
+  assert.ok(html.includes('<p>LoamLabs</p>')); assert.ok(html.includes('5-7 business days'));
+  assert.equal(text.endsWith('\nLoamLabs'), true);
+});
