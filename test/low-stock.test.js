@@ -6,7 +6,8 @@ const { spokeLowStock, nippleLowStock, buildReportHtml, memoryFor, explicitThres
 
 // variant(title, qty, threshold, id, historical, sku, variantFlag)
 const variant = (title, qty, threshold, id, hist, sku, vflag) => ({ node: { id: `gid://shopify/ProductVariant/${id}`, title, inventoryQuantity: qty, sku: sku === undefined ? null : sku, inventoryAlertThreshold: threshold == null ? null : { value: String(threshold) }, inventoryMonitoringEnabled: vflag == null ? null : { value: vflag }, historicalOrderCount: hist == null ? null : { value: String(hist) } } });
-const product = (id, title, variants, enabled) => ({ id: `gid://shopify/Product/${id}`, title, inventoryMonitoringEnabled: enabled == null ? null : { value: enabled }, variants: { edges: variants } });
+const product = (id, title, variants, enabled) => ({ id: `gid://shopify/Product/${id}`, title, handle: BUILDER_HANDLES[title], inventoryMonitoringEnabled: enabled == null ? null : { value: enabled }, variants: { edges: variants } });
+const BUILDER_HANDLES = { 'Sapim Aluminum Nipples': 'sapim-aluminum-nipples', 'Sapim Brass Nipples': 'sapim-brass-nipples' };
 const keys = (items) => items.map((i) => i.key);
 
 const spokes = () => [
@@ -44,7 +45,7 @@ test('FLAGS: variant "false" is off on a monitored product (any case, spaces); v
   assert.equal(run('true', 'false'), 1);
   assert.equal(run(null, 'false'), 0);
   assert.equal(run('true', 'true'), 1); assert.equal(run('yes', 'true'), 1, 'other words count as not false');
-  const n = (vflag, pflag) => nippleLowStock([product(1, 'N', [variant('Black', 1, 96, 9, 1, null, vflag)], pflag)]).length;
+  const n = (vflag, pflag) => nippleLowStock([product(1, 'Sapim Brass Nipples', [variant('Black', 1, 96, 9, 1, null, vflag)], pflag)]).length;
   assert.equal(n(null, null), 1, 'nipples need no product switch'); assert.equal(n(null, 'false'), 0); assert.equal(n('false', null), 0); assert.equal(n('true', 'false'), 1);
 });
 
@@ -103,4 +104,21 @@ test('MEMORY: sorted; a failed nipple read keeps the remembered nipple entries o
   assert.deepEqual(memoryFor([{ key: 's:100:1' }], ['s:100:1', 's:200:7', 's:100:9', 'n:400:14'], ['s:200:']), ['s:100:1', 's:200:7']);
   assert.deepEqual(memoryFor([{ key: 's:100:1' }], ['s:200:7', 'NIP-OLD-SKU', null, 5], ['s:200:', 'n:']), ['s:100:1', 's:200:7']);
   assert.deepEqual(memoryFor([], undefined, undefined), []);
+});
+
+test('NIPPLES listed: Double Square 16mm brass and aluminum only; every other type is left out of the report', () => {
+  const p = (id, title, vtitle, handle) => ({ ...product(id, title, [variant(vtitle, 0, 96, id)]), handle });
+  const items = nippleLowStock([
+    p(1, 'Sapim Brass Nipples - SL (Secure Lock)', 'Black', 'sapim-brass-nipples'),
+    p(2, 'Sapim Aluminum Nipples - SL (Secure Lock)', 'Black', 'sapim-aluminum-nipples'),
+    p(3, 'Sapim Brass Spoke Nipples - 14G - 16mm - Double Square', 'Silver', 'x3'),
+    p(4, 'Sapim Brass Nipples - Double Square Polyax Standard', 'Double Square Polyax Standard, 16 mm / Black', 'x4'),
+    p(5, 'Sapim Brass Nipples - Hex Polyax HBT Coated Standard', 'Hex Polyax HBT Coated Standard, 12 mm / Black', 'x5'),
+    p(6, 'Sapim Aluminum Nipples - Polyax Standard', 'Polyax Standard, 16 mm / Black', 'x6'),
+    p(7, 'Sapim Brass Nipples - Polyax Secure Lock', 'Polyax Secure Lock, 16 mm / Black', 'x7'),
+    p(8, 'Sapim Aluminum Nipples - Hex Polyax Secure Lock', 'Hex Polyax Secure Lock, 14 mm / Black', 'x8'),
+    p(9, 'Sapim Brass Nipples - Double Square Polyax Standard', 'Double Square Polyax Standard, 14 mm / Black', 'x9'),
+  ]);
+  assert.deepEqual(items.map((i) => i.key), ['n:1:1', 'n:2:2', 'n:3:3', 'n:4:4']);
+  assert.ok(!buildReportHtml(nippleLowStock([p(6, 'Sapim Aluminum Nipples - Polyax Standard', 'Polyax Standard, 16 mm / Black', 'x6')])).includes('nipple products'), 'an empty nipple section is dropped with its sentence');
 });

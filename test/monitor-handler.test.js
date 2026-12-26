@@ -7,14 +7,14 @@ const path = require('node:path');
 
 const state = { spokeProducts: [], nippleProducts: [], redis: new Map(), redisCalls: [], emails: [], failVariantsFor: new Set(), redisAsArray: true };
 const edge = (id, title, qty, thr, vflag) => ({ node: { id: `gid://shopify/ProductVariant/${id}`, title, inventoryQuantity: qty, sku: null, inventoryAlertThreshold: thr == null ? null : { value: String(thr) }, inventoryMonitoringEnabled: vflag ? { value: vflag } : null, historicalOrderCount: null } });
-const prod = (id, title, flag, edges) => ({ id: `gid://shopify/Product/${id}`, title, flag, edges });
+const prod = (id, title, flag, edges, handle) => ({ id: `gid://shopify/Product/${id}`, title, flag, edges, handle });
 
 class FakeGraphql {
   async query({ data }) {
     const { query, variables } = data;
     if (query.includes('lowStockProducts')) {
       const list = variables.q.includes('component:nipple') ? state.nippleProducts : state.spokeProducts;
-      return { body: { data: { products: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: list.map((p) => ({ id: p.id, title: p.title, inventoryMonitoringEnabled: p.flag ? { value: p.flag } : null })) } } } };
+      return { body: { data: { products: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: list.map((p) => ({ id: p.id, title: p.title, handle: p.handle, inventoryMonitoringEnabled: p.flag ? { value: p.flag } : null })) } } } };
     }
     if (query.includes('lowStockVariants')) {
       if (state.failVariantsFor.has(variables.id)) return { body: { errors: [{ message: 'Throttled' }] } };
@@ -89,9 +89,21 @@ test('a product that cannot be read keeps its remembered entries and is not repo
 test('nipples: a nipple product with a threshold is reported in its own block; an unreadable nipple list keeps the nipple memory and still sends the spoke report', async () => {
   reset();
   state.spokeProducts = [prod(100, 'Sapim', 'true', [edge(1, 'Black / 280mm', 1, 10, null)])];
-  state.nippleProducts = [prod(300, 'Sapim Aluminum Nipples', null, [edge(11, 'Black', 64, 96, null)])];
+  state.nippleProducts = [prod(300, 'Sapim Aluminum Nipples', null, [edge(11, 'Black', 64, 96, null)], 'sapim-aluminum-nipples')];
   await run(); assert.ok(state.emails[0].html.includes('following nipple products')); assert.deepEqual(JSON.parse(state.redis.get('last_report_ids_json')), ['n:300:11', 's:100:1']);
   state.failVariantsFor.add('gid://shopify/Product/300');
   await run(); assert.equal(state.emails.length, 1, 'nothing changed for the products that were read; the failed nipple product keeps its entry');
   assert.deepEqual(JSON.parse(state.redis.get('last_report_ids_json')), ['n:300:11', 's:100:1']);
+});
+
+test('nipples: only Double Square 16mm products are listed, and the subject counts only what is listed', async () => {
+  reset();
+  state.spokeProducts = [prod(100, 'Sapim', 'true', [edge(1, 'Black / 280mm', 1, 10, null)])];
+  state.nippleProducts = [
+    prod(300, 'Sapim Aluminum Nipples - SL (Secure Lock)', null, [edge(11, 'Black', 64, 96, null)], 'sapim-aluminum-nipples'),
+    prod(301, 'Sapim Aluminum Nipples - Polyax Standard', null, [edge(12, 'Polyax Standard, 16 mm / Black', 0, 96, null)], 'sapim-aluminum-nipples-polyax-standard'),
+  ];
+  await run();
+  assert.equal(state.emails[0].subject, 'CUMULATIVE Low Stock Report (2 variants)');
+  assert.ok(state.emails[0].html.includes('SL (Secure Lock)') && !state.emails[0].html.includes('Polyax'));
 });
