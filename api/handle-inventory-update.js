@@ -2,6 +2,7 @@ import { Redis } from '@upstash/redis';
 import { Resend } from 'resend';
 import { createHmac } from 'crypto';
 import { buildItsBack } from '../lib/its-back-email.js';
+import { sendItsBack } from '../lib/its-back-send.js';
 import { syncSiblingInventory, makeSyncGql } from '../lib/sync-siblings.js';
 
 export const config = {
@@ -138,22 +139,26 @@ export default async function handler(req, res) {
       return res.status(200).json({ message: `Synced inventory. No notifications waiting for variant ${variantId}.` });
     }
 
-    const uniqueEmails = [...new Set(emails)];
     const productTitle = variant.product.title;
     const variantTitle = variant.title;
     const productUrl = `${variant.product.onlineStoreUrl}?variant=${variantId}`;
+
     const { html: emailHtmlBody, text: emailTextBody } = buildItsBack({ productTitle, variantTitle, productUrl });
 
-    await resend.emails.send({
-      from: 'LoamLabs Support <notify@loamlabsusa.com>',
-      to: uniqueEmails,
-      subject: `✅ It's Back! ${productTitle} is in stock`,
-      html: emailHtmlBody,
-      text: emailTextBody
+    // One email per person; an address leaves the list only after its send worked (lib/its-back-send.js).
+    const { sent, failed } = await sendItsBack({
+      redisKey,
+      emails,
+      message: {
+        from: 'LoamLabs Support <notify@loamlabsusa.com>',
+        subject: `✅ It's Back! ${productTitle} is in stock`,
+        html: emailHtmlBody,
+        text: emailTextBody
+      },
+      redis,
+      resend
     });
-
-    await redis.del(redisKey);
-    return res.status(200).json({ success: true, message: `Synced inventory and sent ${uniqueEmails.length} notifications.` });
+    return res.status(200).json({ success: true, message: `Synced inventory and sent ${sent} notifications${failed ? `; ${failed} not sent and kept on the list` : ''}.` });
 
   } catch (error) {
     console.error('Error in /api/handle-inventory-update:', error);
